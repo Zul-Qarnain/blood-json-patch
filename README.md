@@ -23,14 +23,12 @@ JSON type to convert between.
 
 ## Install
 
-Once published:
-
 ```sh
 blood pkg add github:Zul-Qarnain/blood-json-patch@v0.1.0 --name json_patch
 blood pkg lock
 ```
 
-Or from the blood.supply registry, once listed there:
+Or from the [blood.supply registry](https://blood.supply/registry/#/zul-qarnain/json_patch):
 
 ```sh
 blood pkg add zul-qarnain/json_patch
