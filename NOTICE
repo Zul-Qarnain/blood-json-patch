@@ -1,0 +1,32 @@
+blood-json-patch is an independent Blood implementation of JSON
+Patch (RFC 6902), JSON Merge Patch (RFC 7396) and JSON Pointer
+(RFC 6901), ported from the documented semantics of the Rust
+`json-patch` crate, version 6.0.0
+(https://github.com/idubrov/json-patch), including its operation
+model and error kinds. Test examples are taken from RFC 6902
+appendix A and RFC 7396 section 3.
+
+The Rust json-patch crate is dual licensed under MIT and
+Apache-2.0, at the user's option:
+
+The MIT License (MIT)
+
+Copyright (c) 2017 Ivan Dubrov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

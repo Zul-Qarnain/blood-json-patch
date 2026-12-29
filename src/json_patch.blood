@@ -1,0 +1,1342 @@
+namespace json_patch
+
+// JSON Patch (RFC 6902), JSON Merge Patch (RFC 7396), JSON Pointer
+// (RFC 6901) and diff generation, ported from the Rust `json-patch`
+// crate 6.0.0 (MIT/Apache-2.0, by Ivan Dubrov) — behaviour and error
+// kinds mirror the Rust crate; the implementation is independent.
+//
+// Documents are Blood's own `std.json.Value`: parse with
+// `std.json.Value.parse(text)`, print with `value.encode()`.
+// Object members keep their written order and duplicate keys are
+// preserved by the parser; patch operations look a key up by its
+// last occurrence (like `Value.get_view`) and collapse duplicates
+// of a key they touch into one member. Untouched duplicates stay.
+
+/// JSON Patch `add` operation: insert or replace at `path`.
+@derive(std.Eq, std.Show)
+pub struct AddOperation {
+    pub path: str,
+    pub value: std.json.Value,
+}
+
+/// JSON Patch `remove` operation: delete the value at `path`.
+@derive(std.Eq, std.Show)
+pub struct RemoveOperation {
+    pub path: str,
+}
+
+/// JSON Patch `replace` operation: overwrite the existing value at
+/// `path`.
+@derive(std.Eq, std.Show)
+pub struct ReplaceOperation {
+    pub path: str,
+    pub value: std.json.Value,
+}
+
+/// JSON Patch `move` operation: remove at `from`, add at `path`.
+@derive(std.Eq, std.Show)
+pub struct MoveOperation {
+    pub from: str,
+    pub path: str,
+}
+
+/// JSON Patch `copy` operation: clone the value at `from` to `path`.
+@derive(std.Eq, std.Show)
+pub struct CopyOperation {
+    pub from: str,
+    pub path: str,
+}
+
+/// JSON Patch `test` operation: fail unless the value at `path`
+/// deeply equals `value`.
+@derive(std.Eq, std.Show)
+pub struct TestOperation {
+    pub path: str,
+    pub value: std.json.Value,
+}
+
+/// One JSON Patch operation, mirroring Rust's `PatchOperation`.
+@derive(std.Eq, std.Show)
+pub enum PatchOperation {
+    Add(AddOperation),
+    Remove(RemoveOperation),
+    Replace(ReplaceOperation),
+    Move(MoveOperation),
+    Copy(CopyOperation),
+    Test(TestOperation),
+}
+
+/// A JSON Patch document: an ordered list of operations, mirroring
+/// Rust's `Patch(pub Vec<PatchOperation>)`.
+@derive(std.Eq, std.Show)
+pub struct Patch {
+    pub operations: Vec<PatchOperation> = [],
+}
+
+/// Why applying a patch failed. The four kinds are exactly the Rust
+/// crate's `PatchErrorKind` variants: every bad or missing `path`
+/// (bad pointer syntax, missing member, bad array index, descending
+/// into a scalar, removing the root) is `InvalidPointer`, and the
+/// same problems in a `move`/`copy` `from` are `InvalidFromPointer`.
+@derive(Copy, std.Eq, std.Show)
+pub enum PatchErrorKind {
+    TestFailed,
+    InvalidFromPointer,
+    InvalidPointer,
+    CannotMoveInsideItself,
+}
+
+/// Applying a patch failed at operation `operation` (0-based), whose
+/// `path` is recorded here, mirroring Rust's `PatchError`. The target
+/// document is left unchanged: `patch` never mutates its input, and
+/// `patch_mut` only assigns on success.
+@derive(std.Eq, std.Show)
+pub struct PatchError {
+    pub operation: u64,
+    pub path: str,
+    pub kind: PatchErrorKind,
+}
+
+/// A patch document could not be read: not JSON, not an array, or an
+/// operation object with a missing/ mistyped `op`, `path`, `value`
+/// or `from`. `operation` is the 0-based index when one operation is
+/// at fault, `.None` for the document as a whole. Rust surfaces this
+/// as a serde error from `from_value`; Blood has no serde, so the
+/// message is carried here instead.
+@derive(std.Eq, std.Show)
+pub struct ParseError {
+    pub operation: Option<u64>,
+    pub message: str,
+}
+
+pub fn Patch.new() -> Patch {
+    Patch { operations: [] }
+}
+
+pub fn Patch.push(mut p: Patch, op: PatchOperation) {
+    p.operations.push(op.clone())
+}
+
+pub fn Patch.len(p: Patch) -> u64 {
+    p.operations.len()
+}
+
+pub fn PatchOperation.add(path: str, value: std.json.Value) -> PatchOperation {
+    .Add(AddOperation { path: path.clone(), value: value.clone() })
+}
+
+pub fn PatchOperation.remove(path: str) -> PatchOperation {
+    .Remove(RemoveOperation { path: path.clone() })
+}
+
+pub fn PatchOperation.replace(path: str, value: std.json.Value) -> PatchOperation {
+    .Replace(ReplaceOperation { path: path.clone(), value: value.clone() })
+}
+
+pub fn PatchOperation.move_to(from: str, path: str) -> PatchOperation {
+    .Move(MoveOperation { from: from.clone(), path: path.clone() })
+}
+
+pub fn PatchOperation.copy_to(from: str, path: str) -> PatchOperation {
+    .Copy(CopyOperation { from: from.clone(), path: path.clone() })
+}
+
+pub fn PatchOperation.test(path: str, value: std.json.Value) -> PatchOperation {
+    .Test(TestOperation { path: path.clone(), value: value.clone() })
+}
+
+/// The `path` of any operation.
+pub fn PatchOperation.path(op: PatchOperation) -> str {
+    match op {
+        .Add(inner) => inner.path.clone(),
+        .Remove(inner) => inner.path.clone(),
+        .Replace(inner) => inner.path.clone(),
+        .Move(inner) => inner.path.clone(),
+        .Copy(inner) => inner.path.clone(),
+        .Test(inner) => inner.path.clone(),
+    }
+}
+
+/// The operation name: "add", "remove", "replace", "move", "copy"
+/// or "test".
+pub fn PatchOperation.name(op: PatchOperation) -> str {
+    match op {
+        .Add(_) => "add",
+        .Remove(_) => "remove",
+        .Replace(_) => "replace",
+        .Move(_) => "move",
+        .Copy(_) => "copy",
+        .Test(_) => "test",
+    }
+}
+
+fn patch_error(operation: u64, path: str, kind: PatchErrorKind) -> PatchError {
+    PatchError { operation: operation, path: path.clone(), kind: kind }
+}
+
+// ---------------------------------------------------------------------
+// JSON Pointer (RFC 6901)
+
+/// Escape one reference token for use in a pointer: `~` becomes
+/// `~0` and `/` becomes `~1`.
+pub fn escape_token(token: str) -> str {
+    token.replace("~", "~0").replace("/", "~1")
+}
+
+/// Unescape one reference token. Returns `.None` when a `~` is not
+/// followed by `0` or `1`, which RFC 6901 does not allow.
+/// `~01` unescapes to `~1`, not to `/` (escape ordering, RFC 6902
+/// appendix A.14).
+pub fn unescape_token(token: str) -> Option<str> {
+    if !valid_escapes(token) {
+        return .None
+    }
+    .Some(token.replace("~1", "/").replace("~0", "~"))
+}
+
+fn valid_escapes(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 126 {
+            if i + 1 >= text.len() {
+                return false
+            }
+            let next = text.byte(i + 1)
+            if next != 48 && next != 49 {
+                return false
+            }
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    true
+}
+
+/// Split a pointer into unescaped tokens. `""` is the root (no
+/// tokens), `"/"` is one empty-string key. `.None` when the pointer
+/// is not empty and does not start with `/`, or an escape is bad.
+fn parse_pointer(path: str) -> Option<Vec<str>> {
+    if path == "" {
+        let empty: Vec<str> = []
+        return .Some(empty)
+    }
+    if !path.starts_with("/") {
+        return .None
+    }
+    if !valid_escapes(path) {
+        return .None
+    }
+    let parts = path.split("/")
+    let tokens: Vec<str> = []
+    for i in 1..parts.len() {
+        tokens.push(parts[i].replace("~1", "/").replace("~0", "~"))
+    }
+    .Some(tokens)
+}
+
+/// Parse an array index token: `0`, or digits with no leading zero.
+/// `.None` for `-`, empty, signed, spaced or non-digit tokens.
+/// Absurdly large indexes return a sentinel bigger than any array,
+/// so callers report them as out of range.
+fn parse_index(token: str) -> Option<u64> {
+    if token.len() == 0 {
+        return .None
+    }
+    if token.len() > 1 && token.byte(0) == 48 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..token.len() {
+        let byte = token.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        if value > 1000000000000 {
+            return .Some(1000000000001)
+        }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    .Some(value)
+}
+
+/// Read the value a pointer names, or `.None` when the pointer is
+/// malformed or names nothing in the document. Extra beyond the
+/// Rust crate, which leaves pointer lookup to its `jsonptr`
+/// dependency.
+pub fn pointer_get(doc: std.json.Value, path: str) -> Option<std.json.Value> {
+    if parse_pointer(path) is .Some(tokens) {
+        return get_at(doc, tokens, 0)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------
+// Object helpers. Members keep written order; a key lookup uses the
+// last occurrence, and setting/removing a key collapses its
+// duplicates into a single member at the first occurrence's place.
+
+fn object_from_vecs(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let out_keys = std.buf.new<str>()
+    let out_values = std.buf.new<std.json.Value>()
+    for i in 0..keys.len() {
+        out_keys.push(keys[i].clone())
+        out_values.push(values[i].clone())
+    }
+    .Object { keys: out_keys, values: out_values }
+}
+
+/// Unique members, last value wins, order of first occurrence.
+fn unique_members(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+) -> (Vec<str>, Vec<std.json.Value>) {
+    let out_keys: Vec<str> = []
+    let out_values: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let found: u64 = 0
+        let at: u64 = 0
+        for j in 0..out_keys.len() {
+            if out_keys[j] == key {
+                found = 1
+                at = j
+            }
+        }
+        if found == 1 {
+            out_values[at] = values[i].clone()
+        } else {
+            out_keys.push(key)
+            out_values.push(values[i].clone())
+        }
+    }
+    (out_keys, out_values)
+}
+
+fn member_last(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    key: str,
+) -> Option<std.json.Value> {
+    let found: u64 = 0
+    let result = std.json.Value.Null
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            found = 1
+            result = values[i].clone()
+        }
+    }
+    if found == 1 {
+        .Some(result)
+    } else {
+        .None
+    }
+}
+
+fn member_of(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => member_last(keys, values, key),
+        _ => .None,
+    }
+}
+
+/// Set `key` to `value`, collapsing duplicates; a new key is
+/// appended, an existing key keeps its first position.
+fn object_set(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    key: str,
+    value: std.json.Value,
+) -> std.json.Value {
+    let out_keys: Vec<str> = []
+    let out_values: Vec<std.json.Value> = []
+    let placed: u64 = 0
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            if placed == 0 {
+                out_keys.push(key.clone())
+                out_values.push(value.clone())
+                placed = 1
+            }
+        } else {
+            out_keys.push(keys[i].clone())
+            out_values.push(values[i].clone())
+        }
+    }
+    if placed == 0 {
+        out_keys.push(key.clone())
+        out_values.push(value.clone())
+    }
+    object_from_vecs(out_keys, out_values)
+}
+
+/// Remove every occurrence of `key`; `.None` when it is absent.
+/// Returns the new object and the last removed value.
+fn object_remove(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    key: str,
+) -> Option<(std.json.Value, std.json.Value)> {
+    let out_keys: Vec<str> = []
+    let out_values: Vec<std.json.Value> = []
+    let found: u64 = 0
+    let removed = std.json.Value.Null
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            found = 1
+            removed = values[i].clone()
+        } else {
+            out_keys.push(keys[i].clone())
+            out_values.push(values[i].clone())
+        }
+    }
+    if found == 0 {
+        return .None
+    }
+    .Some((object_from_vecs(out_keys, out_values), removed))
+}
+
+// ---------------------------------------------------------------------
+// Walking a document by pointer tokens. Each transform rebuilds the
+// path it touches and clones the rest, so the input is never
+// mutated and a failed patch changes nothing.
+
+fn get_at(
+    doc: std.json.Value,
+    tokens: Vec<str>,
+    depth: u64,
+) -> Option<std.json.Value> {
+    if depth >= tokens.len() {
+        return .Some(doc.clone())
+    }
+    let token = tokens[depth].clone()
+    match doc {
+        .Object { keys, values } => {
+            if member_last(keys, values, token) is .Some(inner) {
+                return get_at(inner, tokens, depth + 1)
+            }
+            .None
+        }
+        .List { items } => {
+            if parse_index(token) is .Some(index) {
+                if index < items.len() {
+                    return get_at(items[index].clone(), tokens, depth + 1)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// `add` semantics at `tokens[depth..]`: object members are created
+/// or replaced, array elements inserted (index may equal the
+/// length, `-` appends, final token only). `.None` is an invalid
+/// pointer for this document.
+fn add_at(
+    doc: std.json.Value,
+    tokens: Vec<str>,
+    depth: u64,
+    value: std.json.Value,
+    replace_only: bool,
+) -> Option<std.json.Value> {
+    if depth >= tokens.len() {
+        return .Some(value.clone())
+    }
+    let token = tokens[depth].clone()
+    let last = depth + 1 == tokens.len()
+    match doc {
+        .Object { keys, values } => {
+            if last {
+                return .Some(object_set(keys, values, token, value))
+            }
+            if member_last(keys, values, token) is .Some(inner) {
+                if add_at(inner, tokens, depth + 1, value, replace_only) is .Some(updated) {
+                    return .Some(object_set(keys, values, token, updated))
+                }
+            }
+            .None
+        }
+        .List { items } => {
+            if token == "-" {
+                if !last || replace_only {
+                    return .None
+                }
+                let out = std.buf.new<std.json.Value>()
+                for i in 0..items.len() {
+                    out.push(items[i].clone())
+                }
+                out.push(value.clone())
+                return .Some(std.json.Value.List { items: out })
+            }
+            if parse_index(token) is .Some(index) {
+                if last {
+                    if replace_only {
+                        if index >= items.len() {
+                            return .None
+                        }
+                        let out = std.buf.new<std.json.Value>()
+                        for i in 0..items.len() {
+                            if i == index {
+                                out.push(value.clone())
+                            } else {
+                                out.push(items[i].clone())
+                            }
+                        }
+                        return .Some(std.json.Value.List { items: out })
+                    }
+                    if index > items.len() {
+                        return .None
+                    }
+                    let out = std.buf.new<std.json.Value>()
+                    for i in 0..items.len() {
+                        if i == index {
+                            out.push(value.clone())
+                        }
+                        out.push(items[i].clone())
+                    }
+                    if index == items.len() {
+                        out.push(value.clone())
+                    }
+                    return .Some(std.json.Value.List { items: out })
+                }
+                if index < items.len() {
+                    if add_at(items[index].clone(), tokens, depth + 1, value, replace_only)
+                        is .Some(updated)
+                    {
+                        let out = std.buf.new<std.json.Value>()
+                        for i in 0..items.len() {
+                            if i == index {
+                                out.push(updated.clone())
+                            } else {
+                                out.push(items[i].clone())
+                            }
+                        }
+                        return .Some(std.json.Value.List { items: out })
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Remove at `tokens[depth..]`, returning the new document and the
+/// removed value. Removing the root (no tokens) is rejected, as in
+/// the Rust crate: it would leave no document.
+fn remove_at(
+    doc: std.json.Value,
+    tokens: Vec<str>,
+    depth: u64,
+) -> Option<(std.json.Value, std.json.Value)> {
+    if depth >= tokens.len() {
+        return .None
+    }
+    let token = tokens[depth].clone()
+    let last = depth + 1 == tokens.len()
+    match doc {
+        .Object { keys, values } => {
+            if last {
+                return object_remove(keys, values, token)
+            }
+            if member_last(keys, values, token) is .Some(inner) {
+                if remove_at(inner, tokens, depth + 1) is .Some(pair) {
+                    let updated = object_set(keys, values, token, pair.0)
+                    return .Some((updated, pair.1))
+                }
+            }
+            .None
+        }
+        .List { items } => {
+            if parse_index(token) is .Some(index) {
+                if index < items.len() {
+                    if last {
+                        let out = std.buf.new<std.json.Value>()
+                        for i in 0..items.len() {
+                            if i != index {
+                                out.push(items[i].clone())
+                            }
+                        }
+                        let doc_out = std.json.Value.List { items: out }
+                        return .Some((doc_out, items[index].clone()))
+                    }
+                    if remove_at(items[index].clone(), tokens, depth + 1)
+                        is .Some(pair)
+                    {
+                        let out = std.buf.new<std.json.Value>()
+                        for i in 0..items.len() {
+                            if i == index {
+                                out.push(pair.0.clone())
+                            } else {
+                                out.push(items[i].clone())
+                            }
+                        }
+                        let doc_out = std.json.Value.List { items: out }
+                        return .Some((doc_out, pair.1))
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Deep equality with RFC 6902 `test` semantics: objects compare
+// unordered (last duplicate wins), arrays element by element, and
+// numbers by exact mathematical value, so 1, 1.0 and 1e0 are equal
+// and "1" is not 1. This is stricter than `std.json.Value`'s own
+// `==`, which also compares member order and number spelling.
+
+/// Deep equality as the `test` operation uses it.
+pub fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value } => {
+            if b.as_bool() is .Some(other) {
+                return other == value
+            }
+            false
+        }
+        .Number { value } => {
+            match b {
+                .Number { value: other } =>
+                    canonical_number(value.text) == canonical_number(other.text),
+                _ => false,
+            }
+        }
+        .Str { value } => {
+            if b.as_str() is .Some(other) {
+                return other == value
+            }
+            false
+        }
+        .List { items } => {
+            match b {
+                .List { items: other } => {
+                    if items.len() != other.len() {
+                        return false
+                    }
+                    for i in 0..items.len() {
+                        if !equal(items[i].clone(), other[i].clone()) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        .Object { keys, values } => {
+            match b {
+                .Object { keys: other_keys, values: other_values } => {
+                    let mine = unique_members(keys, values)
+                    let theirs = unique_members(other_keys, other_values)
+                    if mine.0.len() != theirs.0.len() {
+                        return false
+                    }
+                    for i in 0..mine.0.len() {
+                        let found: u64 = 0
+                        let my_value = mine.1[i].clone()
+                        for j in 0..theirs.0.len() {
+                            if theirs.0[j] == mine.0[i] {
+                                found = 1
+                                if !equal(my_value, theirs.1[j].clone()) {
+                                    return false
+                                }
+                            }
+                        }
+                        if found == 0 {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Canonical form of a JSON number's exact value: significant
+/// digits with no leading/trailing zeros, times a power of ten.
+/// The exponent is adjusted as a decimal string, so even
+/// `1e100000000000000000000` compares exactly.
+fn canonical_number(text: str) -> str {
+    let i: u64 = 0
+    let negative = false
+    if i < text.len() && text.byte(i) == 45 {
+        negative = true
+        i = i + 1
+    }
+    let int_start = i
+    while i < text.len() && is_digit(text.byte(i)) {
+        i = i + 1
+    }
+    let digits = text[int_start..i].clone()
+    let frac_len: u64 = 0
+    if i < text.len() && text.byte(i) == 46 {
+        i = i + 1
+        let frac_start = i
+        while i < text.len() && is_digit(text.byte(i)) {
+            i = i + 1
+        }
+        frac_len = i - frac_start
+        digits.push(text[frac_start..i])
+    }
+    let exponent = "0"
+    if i < text.len() && (text.byte(i) == 101 || text.byte(i) == 69) {
+        i = i + 1
+        exponent = text[i..text.len()].clone()
+    }
+    let first: u64 = 0
+    while first < digits.len() && digits.byte(first) == 48 {
+        first = first + 1
+    }
+    if first >= digits.len() {
+        return "0"
+    }
+    let last = digits.len() - 1
+    while digits.byte(last) == 48 {
+        last = last - 1
+    }
+    let significant = digits[first..last + 1].clone()
+    let trailing = digits.len() - 1 - last
+    let delta = trailing.to_i64() - frac_len.to_i64()
+    let adjusted = adjust_exponent(exponent, delta)
+    if negative {
+        "-${significant}e$adjusted"
+    } else {
+        "${significant}e$adjusted"
+    }
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= 48 && byte <= 57
+}
+
+/// Add a small signed delta to a signed decimal exponent string of
+/// any size, returning a canonical signed string.
+fn adjust_exponent(exponent: str, delta: i64) -> str {
+    let negative = false
+    let magnitude = exponent.clone()
+    if magnitude.starts_with("-") {
+        negative = true
+        magnitude = magnitude[1..magnitude.len()].clone()
+    } else if magnitude.starts_with("+") {
+        magnitude = magnitude[1..magnitude.len()].clone()
+    }
+    let start: u64 = 0
+    while start + 1 < magnitude.len() && magnitude.byte(start) == 48 {
+        start = start + 1
+    }
+    magnitude = magnitude[start..magnitude.len()].clone()
+    if magnitude == "0" {
+        negative = false
+    }
+    if delta == 0 {
+        if negative {
+            return "-$magnitude"
+        }
+        return magnitude
+    }
+    let delta_negative = delta < 0
+    let delta_mag = if delta_negative { (0 - delta).to_u64() } else { delta.to_u64() }
+    if negative == delta_negative {
+        let sum = magnitude_add(magnitude, delta_mag)
+        if negative {
+            return "-$sum"
+        }
+        return sum
+    }
+    let cmp = magnitude_cmp_small(magnitude, delta_mag)
+    if cmp == 0 {
+        return "0"
+    }
+    if cmp > 0 {
+        let diff = magnitude_sub(magnitude, delta_mag)
+        if negative {
+            return "-$diff"
+        }
+        return diff
+    }
+    let diff = small_sub_magnitude(delta_mag, magnitude)
+    if delta_negative {
+        return "-$diff"
+    }
+    diff
+}
+
+/// Compare a decimal magnitude string with a small number:
+/// -1, 0 or 1.
+fn magnitude_cmp_small(magnitude: str, small: u64) -> i64 {
+    let small_text = "$small"
+    if magnitude.len() < small_text.len() {
+        return -1
+    }
+    if magnitude.len() > small_text.len() {
+        return 1
+    }
+    for i in 0..magnitude.len() {
+        if magnitude.byte(i) < small_text.byte(i) {
+            return -1
+        }
+        if magnitude.byte(i) > small_text.byte(i) {
+            return 1
+        }
+    }
+    0
+}
+
+fn digits_to_string(digits: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..digits.len() {
+        out.push("0123456789"[digits[i]..digits[i] + 1])
+    }
+    out
+}
+
+fn magnitude_add(magnitude: str, small: u64) -> str {
+    let reversed: Vec<u64> = []
+    let carry = small
+    let i = magnitude.len()
+    while i > 0 {
+        i = i - 1
+        let total = (magnitude.byte(i) - 48).to_u64() + carry % 10
+        carry = carry / 10 + total / 10
+        reversed.push(total % 10)
+    }
+    while carry > 0 {
+        reversed.push(carry % 10)
+        carry = carry / 10
+    }
+    let digits: Vec<u64> = []
+    let j = reversed.len()
+    while j > 0 {
+        j = j - 1
+        digits.push(reversed[j])
+    }
+    digits_to_string(digits)
+}
+
+/// `magnitude - small`, where magnitude is the larger number.
+fn magnitude_sub(magnitude: str, small: u64) -> str {
+    let reversed: Vec<u64> = []
+    let rest = small
+    let borrow: u64 = 0
+    let i = magnitude.len()
+    while i > 0 {
+        i = i - 1
+        let digit = (magnitude.byte(i) - 48).to_u64()
+        let sub = rest % 10 + borrow
+        rest = rest / 10
+        if digit >= sub {
+            reversed.push(digit - sub)
+            borrow = 0
+        } else {
+            reversed.push(digit + 10 - sub)
+            borrow = 1
+        }
+    }
+    let digits: Vec<u64> = []
+    let j = reversed.len()
+    while j > 0 {
+        j = j - 1
+        digits.push(reversed[j])
+    }
+    let text = digits_to_string(digits)
+    let start: u64 = 0
+    while start + 1 < text.len() && text.byte(start) == 48 {
+        start = start + 1
+    }
+    text[start..text.len()].clone()
+}
+
+/// `small - magnitude`, where small is the larger number.
+fn small_sub_magnitude(small: u64, magnitude: str) -> str {
+    let value: u64 = 0
+    for i in 0..magnitude.len() {
+        value = value * 10 + (magnitude.byte(i) - 48).to_u64()
+    }
+    "${small - value}"
+}
+
+// ---------------------------------------------------------------------
+// Applying patches
+
+fn is_proper_prefix(prefix: Vec<str>, tokens: Vec<str>) -> bool {
+    if prefix.len() >= tokens.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if prefix[i] != tokens[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn tokens_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn apply_one(
+    doc: std.json.Value,
+    op: PatchOperation,
+    index: u64,
+) -> std.json.Value fails { PatchError } {
+    match op {
+        .Add(inner) => {
+            if parse_pointer(inner.path) is .Some(tokens) {
+                if add_at(doc, tokens, 0, inner.value, false) is .Some(updated) {
+                    return updated
+                }
+            }
+            fail patch_error(index, inner.path, .InvalidPointer)
+        }
+        .Remove(inner) => {
+            if parse_pointer(inner.path) is .Some(tokens) {
+                if remove_at(doc, tokens, 0) is .Some(pair) {
+                    return pair.0
+                }
+            }
+            fail patch_error(index, inner.path, .InvalidPointer)
+        }
+        .Replace(inner) => {
+            if parse_pointer(inner.path) is .Some(tokens) {
+                if get_at(doc, tokens, 0) is .Some(_) {
+                    if add_at(doc, tokens, 0, inner.value, true) is .Some(updated) {
+                        return updated
+                    }
+                }
+            }
+            fail patch_error(index, inner.path, .InvalidPointer)
+        }
+        .Test(inner) => {
+            if parse_pointer(inner.path) is .Some(tokens) {
+                if get_at(doc, tokens, 0) is .Some(found) {
+                    if equal(found, inner.value) {
+                        return doc.clone()
+                    }
+                    fail patch_error(index, inner.path, .TestFailed)
+                }
+            }
+            fail patch_error(index, inner.path, .InvalidPointer)
+        }
+        .Copy(inner) => {
+            let from_tokens = parse_pointer(inner.from)
+            let path_tokens = parse_pointer(inner.path)
+            if from_tokens is .Some(from) {
+                if get_at(doc, from, 0) is .Some(value) {
+                    if path_tokens is .Some(tokens) {
+                        if add_at(doc, tokens, 0, value, false) is .Some(updated) {
+                            return updated
+                        }
+                    }
+                    fail patch_error(index, inner.path, .InvalidPointer)
+                }
+            }
+            fail patch_error(index, inner.path, .InvalidFromPointer)
+        }
+        .Move(inner) => {
+            let from_tokens = parse_pointer(inner.from)
+            let path_tokens = parse_pointer(inner.path)
+            if from_tokens is .Some(from) {
+                if path_tokens is .Some(tokens) {
+                    if is_proper_prefix(from, tokens) {
+                        fail patch_error(index, inner.path, .CannotMoveInsideItself)
+                    }
+                    if tokens_equal(from, tokens) {
+                        if get_at(doc, from, 0) is .Some(_) {
+                            return doc.clone()
+                        }
+                        fail patch_error(index, inner.path, .InvalidFromPointer)
+                    }
+                    if remove_at(doc, from, 0) is .Some(pair) {
+                        if add_at(pair.0, tokens, 0, pair.1, false) is .Some(updated) {
+                            return updated
+                        }
+                        fail patch_error(index, inner.path, .InvalidPointer)
+                    }
+                    fail patch_error(index, inner.path, .InvalidFromPointer)
+                }
+                fail patch_error(index, inner.path, .InvalidPointer)
+            }
+            fail patch_error(index, inner.path, .InvalidFromPointer)
+        }
+    }
+}
+
+/// Apply a whole patch, returning the patched document. The input
+/// is never mutated, so a failing patch is atomic by construction —
+/// stronger than the Rust crate's revert-on-failure `patch`, with
+/// the same observable result. Operations run in order, each on
+/// the result of the previous one.
+pub fn patch(
+    doc: std.json.Value,
+    patch_doc: Patch,
+) -> std.json.Value fails { PatchError } {
+    let result = doc.clone()
+    for i in 0..patch_doc.operations.len() {
+        result = apply_one(result, patch_doc.operations[i].clone(), i)?
+    }
+    result
+}
+
+/// Apply a patch in place, like Rust's `patch(&mut doc, ..)`: on
+/// failure `doc` is left exactly as it was. There is no
+/// `patch_unsafe` equivalent; atomic is the only mode.
+pub fn patch_mut(mut doc: std.json.Value, patch_doc: Patch) fails { PatchError } {
+    doc = patch(doc, patch_doc)?
+}
+
+// ---------------------------------------------------------------------
+// JSON Merge Patch (RFC 7396)
+
+/// Apply a merge patch, returning the merged document. A non-object
+/// patch replaces the document; an object patch merges member by
+/// member, `null` deletes a member, and nested objects merge
+/// recursively. The input is never mutated.
+pub fn merge(doc: std.json.Value, patch_doc: std.json.Value) -> std.json.Value {
+    match patch_doc {
+        .Object { keys, values } => {
+            let patch_members = unique_members(keys, values)
+            let base_keys: Vec<str> = []
+            let base_values: Vec<std.json.Value> = []
+            match doc {
+                .Object { keys: doc_keys, values: doc_values } => {
+                    let members = unique_members(doc_keys, doc_values)
+                    for i in 0..members.0.len() {
+                        base_keys.push(members.0[i].clone())
+                        base_values.push(members.1[i].clone())
+                    }
+                }
+                _ => {}
+            }
+            for i in 0..patch_members.0.len() {
+                let key = patch_members.0[i].clone()
+                let patch_value = patch_members.1[i].clone()
+                let at: u64 = 0
+                let found: u64 = 0
+                for j in 0..base_keys.len() {
+                    if base_keys[j] == key {
+                        found = 1
+                        at = j
+                    }
+                }
+                if patch_value.is_null() {
+                    if found == 1 {
+                        let kept_keys: Vec<str> = []
+                        let kept_values: Vec<std.json.Value> = []
+                        for j in 0..base_keys.len() {
+                            if j != at {
+                                kept_keys.push(base_keys[j].clone())
+                                kept_values.push(base_values[j].clone())
+                            }
+                        }
+                        base_keys = kept_keys
+                        base_values = kept_values
+                    }
+                } else {
+                    let existing = if found == 1 {
+                        base_values[at].clone()
+                    } else {
+                        std.json.Value.Null
+                    }
+                    let merged = merge(existing, patch_value)
+                    if found == 1 {
+                        base_values[at] = merged
+                    } else {
+                        base_keys.push(key)
+                        base_values.push(merged)
+                    }
+                }
+            }
+            object_from_vecs(base_keys, base_values)
+        }
+        _ => patch_doc.clone(),
+    }
+}
+
+/// Apply a merge patch in place, like Rust's `merge(&mut doc, ..)`.
+pub fn merge_mut(mut doc: std.json.Value, patch_doc: std.json.Value) {
+    doc = merge(doc, patch_doc)
+}
+
+// ---------------------------------------------------------------------
+// Diff generation (the Rust crate's default `diff` feature)
+
+/// Generate a patch that turns `left` into `right`:
+/// `patch(left, diff(left, right))` deeply equals `right`.
+/// Objects diff member by member, arrays by position (common
+/// prefix recursed, tail removed high-to-low or added in order),
+/// anything else is one `replace`. The result is deterministic
+/// but not guaranteed minimal — no move detection, like the Rust
+/// crate's treediff-based output.
+pub fn diff(left: std.json.Value, right: std.json.Value) -> Patch {
+    let operations: Vec<PatchOperation> = []
+    diff_at("", left, right, mut operations)
+    Patch { operations: operations }
+}
+
+fn diff_at(
+    path: str,
+    left: std.json.Value,
+    right: std.json.Value,
+    mut operations: Vec<PatchOperation>,
+) {
+    if equal(left, right) {
+        return
+    }
+    match left {
+        .Object { keys, values } => {
+            match right {
+                .Object { keys: other_keys, values: other_values } => {
+                    let mine = unique_members(keys, values)
+                    let theirs = unique_members(other_keys, other_values)
+                    for i in 0..mine.0.len() {
+                        let key = mine.0[i].clone()
+                        let in_theirs: u64 = 0
+                        for j in 0..theirs.0.len() {
+                            if theirs.0[j] == key {
+                                in_theirs = 1
+                            }
+                        }
+                        if in_theirs == 0 {
+                            operations.push(PatchOperation.remove(
+                                "$path/${escape_token(key)}",
+                            ))
+                        }
+                    }
+                    for j in 0..theirs.0.len() {
+                        let key = theirs.0[j].clone()
+                        let child = "$path/${escape_token(key)}"
+                        let found: u64 = 0
+                        let at: u64 = 0
+                        for i in 0..mine.0.len() {
+                            if mine.0[i] == key {
+                                found = 1
+                                at = i
+                            }
+                        }
+                        if found == 0 {
+                            operations.push(PatchOperation.add(
+                                child,
+                                theirs.1[j].clone(),
+                            ))
+                        } else {
+                            diff_at(
+                                child,
+                                mine.1[at].clone(),
+                                theirs.1[j].clone(),
+                                mut operations,
+                            )
+                        }
+                    }
+                    return
+                }
+                _ => {}
+            }
+        }
+        .List { items } => {
+            match right {
+                .List { items: other } => {
+                    let common = if items.len() < other.len() {
+                        items.len()
+                    } else {
+                        other.len()
+                    }
+                    for i in 0..common {
+                        diff_at(
+                            "$path/$i",
+                            items[i].clone(),
+                            other[i].clone(),
+                            mut operations,
+                        )
+                    }
+                    if items.len() > other.len() {
+                        let i = items.len()
+                        while i > other.len() {
+                            i = i - 1
+                            operations.push(PatchOperation.remove("$path/$i"))
+                        }
+                    }
+                    for i in common..other.len() {
+                        operations.push(PatchOperation.add(
+                            "$path/$i",
+                            other[i].clone(),
+                        ))
+                    }
+                    return
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    operations.push(PatchOperation.replace(path, right))
+}
+
+// ---------------------------------------------------------------------
+// Reading and writing patch documents
+
+fn parse_error(operation: Option<u64>, message: str) -> ParseError {
+    ParseError { operation: operation, message: message.clone() }
+}
+
+/// Build a `Patch` from a parsed JSON value, mirroring Rust's
+/// `from_value`. The value must be an array of operation objects;
+/// unrecognized members are ignored (RFC 6902 section 3), and a
+/// duplicated member's last occurrence wins, matching how
+/// `std.json.Value` lookup works.
+pub fn from_value(value: std.json.Value) -> Patch fails { ParseError } {
+    match value {
+        .List { items } => {
+            let operations: Vec<PatchOperation> = []
+            for i in 0..items.len() {
+                operations.push(operation_from_value(items[i].clone(), i)?)
+            }
+            Patch { operations: operations }
+        }
+        _ => fail parse_error(
+            .None,
+            "patch document must be an array of operations",
+        ),
+    }
+}
+
+fn operation_from_value(
+    value: std.json.Value,
+    index: u64,
+) -> PatchOperation fails { ParseError } {
+    if !value.is_object() {
+        fail parse_error(.Some(index), "operation must be an object")
+    }
+    let op = member_string(value, "op", index)?
+    let path = member_string(value, "path", index)?
+    if op == "add" {
+        return PatchOperation.add(path, member_value(value, index)?)
+    }
+    if op == "remove" {
+        return PatchOperation.remove(path)
+    }
+    if op == "replace" {
+        return PatchOperation.replace(path, member_value(value, index)?)
+    }
+    if op == "move" {
+        return PatchOperation.move_to(member_string(value, "from", index)?, path)
+    }
+    if op == "copy" {
+        return PatchOperation.copy_to(member_string(value, "from", index)?, path)
+    }
+    if op == "test" {
+        return PatchOperation.test(path, member_value(value, index)?)
+    }
+    fail parse_error(.Some(index), "unknown op \"$op\"")
+}
+
+fn member_string(
+    value: std.json.Value,
+    key: str,
+    index: u64,
+) -> str fails { ParseError } {
+    if member_of(value, key) is .Some(member) {
+        if member.as_str() is .Some(text) {
+            return text
+        }
+        fail parse_error(.Some(index), "\"$key\" must be a string")
+    }
+    fail parse_error(.Some(index), "operation is missing \"$key\"")
+}
+
+fn member_value(
+    value: std.json.Value,
+    index: u64,
+) -> std.json.Value fails { ParseError } {
+    if member_of(value, "value") is .Some(member) {
+        return member
+    }
+    fail parse_error(.Some(index), "operation is missing \"value\"")
+}
+
+/// Parse a patch document from JSON text.
+pub fn parse_patch(text: str) -> Patch fails { ParseError } {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(value) => from_value(value)?,
+        .Err(_) => fail parse_error(.None, "patch document is not valid JSON"),
+    }
+}
+
+/// The patch as a JSON value: an array of operation objects with
+/// `op` first, then `path` and `value`, or `from` and `path` for
+/// move/copy.
+pub fn to_value(patch_doc: Patch) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..patch_doc.operations.len() {
+        items.push(operation_to_value(patch_doc.operations[i].clone()))
+    }
+    .List { items: items }
+}
+
+/// The patch as compact JSON text, ready to send as
+/// `application/json-patch+json`.
+pub fn encode_patch(patch_doc: Patch) -> str {
+    to_value(patch_doc).encode()
+}
+
+fn operation_object(
+    op: str,
+    path: str,
+    extra_key: str,
+    extra_value: std.json.Value,
+    has_extra: bool,
+) -> std.json.Value {
+    let keys: Vec<str> = ["op", "path"]
+    let values: Vec<std.json.Value> = [
+        .Str { value: op.clone() },
+        .Str { value: path.clone() },
+    ]
+    if has_extra {
+        keys.push(extra_key.clone())
+        values.push(extra_value.clone())
+    }
+    object_from_vecs(keys, values)
+}
+
+/// `move`/`copy` serialize as op, from, path — the Rust struct
+/// field order.
+fn operation_object_from(op: str, from: str, path: str) -> std.json.Value {
+    let keys: Vec<str> = ["op", "from", "path"]
+    let values: Vec<std.json.Value> = [
+        .Str { value: op.clone() },
+        .Str { value: from.clone() },
+        .Str { value: path.clone() },
+    ]
+    object_from_vecs(keys, values)
+}
+
+fn operation_to_value(op: PatchOperation) -> std.json.Value {
+    match op {
+        .Add(inner) =>
+            operation_object("add", inner.path, "value", inner.value, true),
+        .Remove(inner) =>
+            operation_object("remove", inner.path, "", .Null, false),
+        .Replace(inner) =>
+            operation_object("replace", inner.path, "value", inner.value, true),
+        .Move(inner) => operation_object_from("move", inner.from, inner.path),
+        .Copy(inner) => operation_object_from("copy", inner.from, inner.path),
+        .Test(inner) =>
+            operation_object("test", inner.path, "value", inner.value, true),
+    }
+}

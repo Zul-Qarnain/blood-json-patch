@@ -1,0 +1,7 @@
+/// JSON Patch (RFC 6902), JSON Merge Patch (RFC 7396), JSON Pointer (RFC 6901) and diff generation for Blood, ported from the Rust json-patch crate 6.0.0. Pure Blood, no capabilities.
+Package {
+    name: "json_patch"
+    version: "0.1.0"
+    caps: []
+    toolchain: "0.0.26"
+}

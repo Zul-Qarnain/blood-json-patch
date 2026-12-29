@@ -1,0 +1,56 @@
+namespace json_patch.examples.order_patch
+
+/// Patch a fake order document, merge a config update, and diff
+/// two versions. All data is fake. This package declares
+/// `caps: []`, so the example prints with `dbg` (no host
+/// capability needed) instead of stdio.
+/// Run: blood run json_patch.examples.order_patch.main
+pub fn main() fails { json_patch.ParseError, json_patch.PatchError } {
+    let order = std.json.Value.parse(
+        r#"{"id":"ORD-1001","status":"pending","items":[{"sku":"SKU-1","qty":1}],"note":"leave at gate"}"#,
+    ) ?? .Null
+    let update = json_patch.parse_patch(
+        r#"[{"op":"test","path":"/status","value":"pending"},{"op":"replace","path":"/status","value":"confirmed"},{"op":"add","path":"/items/-","value":{"sku":"SKU-2","qty":3}},{"op":"remove","path":"/note"}]"#,
+    )?
+    let confirmed = json_patch.patch(order, update)?
+    let _ = dbg("patched order: ${confirmed.encode()}")
+    let _ = dbg("original untouched: ${order.encode()}")
+
+    let config = std.json.Value.parse(
+        r#"{"theme":"dark","limits":{"daily":100,"burst":10},"debug":true}"#,
+    ) ?? .Null
+    let config_patch = std.json.Value.parse(
+        r#"{"limits":{"burst":25},"debug":null}"#,
+    ) ?? .Null
+    let merged = json_patch.merge(config, config_patch)
+    let _ = dbg("merged config: ${merged.encode()}")
+
+    let before = std.json.Value.parse(r#"{"price":1200,"tags":["new"]}"#) ?? .Null
+    let after = std.json.Value.parse(
+        r#"{"price":999,"tags":["new","sale"],"stock":7}"#,
+    ) ?? .Null
+    let generated = json_patch.diff(before, after)
+    let _ = dbg("generated patch: ${json_patch.encode_patch(generated)}")
+    let applied = json_patch.patch(before, generated)?
+    let _ = dbg("diff reaches target: ${json_patch.equal(applied, after)}")
+
+    // Build a patch by hand and apply it in place.
+    let manual = json_patch.Patch.new()
+    manual.push(json_patch.PatchOperation.replace("/status", .Str { value: "shipped" }))
+    manual.push(json_patch.PatchOperation.copy_to("/id", "/tracking"))
+    let _ = dbg("manual patch has ${manual.len()} operations")
+    for i in 0..manual.len() {
+        let op = manual.operations[i]
+        let _ = dbg("  ${op.name()} ${op.path()}")
+    }
+    let shipped = confirmed
+    json_patch.patch_mut(mut shipped, manual)?
+    let _ = dbg("shipped order: ${shipped.encode()}")
+    let status = json_patch.pointer_get(shipped, "/status") ?? .Null
+    let _ = dbg("status via pointer: ${status.encode()}")
+    let key = json_patch.unescape_token("a~1b") ?? "?"
+    let _ = dbg("unescaped token: $key")
+    let mutable_config = merged
+    json_patch.merge_mut(mut mutable_config, config_patch)
+    let _ = dbg("merge_mut is idempotent here: ${mutable_config.encode()}")
+}
