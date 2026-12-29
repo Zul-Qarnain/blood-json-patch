@@ -53,4 +53,20 @@ pub fn main() fails { json_patch.ParseError, json_patch.PatchError } {
     let mutable_config = merged
     json_patch.merge_mut(mut mutable_config, config_patch)
     let _ = dbg("merge_mut is idempotent here: ${mutable_config.encode()}")
+    // Merge-diff generation: build the merge patch, then apply it.
+    let merge_generated = json_patch.merge_diff(before, after)
+    let _ = dbg("merge diff: ${merge_generated.encode()}")
+    let _ = dbg("merge diff reaches target: ${json_patch.equal(json_patch.merge(before, merge_generated), after)}")
+    let _ = dbg("manual patch is_empty: ${manual.is_empty()}")
+    for i in 0..manual.len() {
+        let op = manual.operations[i]
+        let from = op.from() ?? "-"
+        let val = op.value() ?? .Null
+        let _ = dbg("  op ${op.name()} from=$from value=${val.encode()}")
+    }
+    // patch_unsafe_mut is non-atomic (Rust patch_unsafe parity):
+    // only use it when a partial result on failure is acceptable.
+    let scratch = shipped.clone()
+    json_patch.patch_unsafe_mut(mut scratch, manual)?
+    let _ = dbg("patch_unsafe_mut result: ${scratch.encode()}")
 }

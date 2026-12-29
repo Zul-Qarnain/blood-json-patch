@@ -13,7 +13,7 @@ to Blood 0.0.26. Pure Blood, `caps: []`. Port of Rust json-patch
 ## Install
 
 ```sh
-blood pkg add github:Zul-Qarnain/blood-json-patch@v0.1.0 --name json_patch
+blood pkg add github:Zul-Qarnain/blood-json-patch@v0.1.1 --name json_patch
 blood pkg lock
 ```
 
@@ -26,6 +26,8 @@ json_patch.patch(doc, patch)?        // new Value; input never mutated, failure 
 json_patch.patch_mut(mut doc, patch)? // in place; assigns only on success
 json_patch.merge(doc, patch)         // RFC 7396; null deletes, objects recurse
 json_patch.merge_mut(mut doc, patch)
+json_patch.merge_diff(left, right)   // generate RFC 7396 merge patch (cannot set null)
+json_patch.patch_unsafe_mut(mut doc, patch)? // Rust patch_unsafe: NON-atomic, partial on failure
 json_patch.diff(left, right)         // Patch; patch(left, diff) deep-equals right
 json_patch.parse_patch(text)?        // Patch fails { ParseError }
 json_patch.from_value(value)?        // Patch from parsed JSON value
@@ -38,6 +40,8 @@ json_patch.unescape_token(t)         // Option<str>
 ```
 
 Build operations with `json_patch.Patch.new()` + `patch.push(op)`
+(`patch.len()`, `patch.is_empty()`; inspect with `op.name()`,
+`op.path()`, `op.from()`, `op.value()`)
 and `PatchOperation.add(path, value)`, `.remove(path)`,
 `.replace(path, value)`, `.move_to(from, path)`,
 `.copy_to(from, path)`, `.test(path, value)`. (`move` is a Blood

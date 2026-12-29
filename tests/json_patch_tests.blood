@@ -484,3 +484,79 @@ test "bangla emoji and deep documents" {
         r#"[{"op":"replace","path":"/a/b/c/d/1/e","value":"new"}]"#,
     )? == r#"{"a":{"b":{"c":{"d":[0,{"e":"new"}]}}}}"#
 }
+
+test "patch unsafe mut leaves partial result like rust" {
+    // Rust patch_unsafe: earlier operations stay applied on failure.
+    let doc = value(r#"{"a":1,"b":2}"#)?
+    let bad = json_patch.parse_patch(
+        r#"[{"op":"replace","path":"/a","value":9},{"op":"remove","path":"/missing"}]"#,
+    )?
+    let result = try json_patch.patch_unsafe_mut(mut doc, bad)
+    match result {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.operation == 1
+            assert err.kind == json_patch.PatchErrorKind.InvalidPointer
+        }
+    }
+    assert doc.encode() == r#"{"a":9,"b":2}"#
+    // Success path behaves like patch_mut.
+    let good = json_patch.parse_patch(r#"[{"op":"add","path":"/c","value":3}]"#)?
+    json_patch.patch_unsafe_mut(mut doc, good)?
+    assert doc.encode() == r#"{"a":9,"b":2,"c":3}"#
+}
+
+test "merge diff exact and roundtrip" {
+    let left = value(r#"{"a":1,"b":{"x":1,"y":2},"gone":true}"#)?
+    let right = value(r#"{"a":1,"b":{"x":9},"new":[1]}"#)?
+    let generated = json_patch.merge_diff(left, right)
+    assert generated.encode() == r#"{"b":{"x":9,"y":null},"gone":null,"new":[1]}"#
+    assert json_patch.equal(json_patch.merge(left, generated), right)
+    // Identical documents generate an empty merge patch.
+    assert json_patch.merge_diff(left, left).encode() == "{}"
+    // Non-object right replaces wholesale; non-object left is treated as {}.
+    assert json_patch.merge_diff(left, value("[1]")?).encode() == "[1]"
+    let from_scalar = json_patch.merge_diff(value("42")?, value(r#"{"a":1}"#)?)
+    assert json_patch.equal(json_patch.merge(value("42")?, from_scalar), value(r#"{"a":1}"#)?)
+}
+
+test "merge diff roundtrip pairs" {
+    let pairs = [
+        [r#"{"a":{"b":[1,2]},"c":1}"#, r#"{"a":{"b":[3]},"d":2}"#],
+        ["{}", r#"{"x":{"y":{"z":1}}}"#],
+        [r#"{"x":1,"y":2}"#, "{}"],
+        [r#"{"keep":1,"change":"old"}"#, r#"{"keep":1,"change":"new","extra":false}"#],
+    ]
+    for i in 0..pairs.len() {
+        let left = value(pairs[i][0])?
+        let right = value(pairs[i][1])?
+        let merged = json_patch.merge(left, json_patch.merge_diff(left, right))
+        assert json_patch.equal(merged, right)
+    }
+    // Inherent RFC 7396 limit: a null member in right cannot be set.
+    let left = value("{}")?
+    let right = value(r#"{"a":null}"#)?
+    let merged = json_patch.merge(left, json_patch.merge_diff(left, right))
+    assert merged.encode() == "{}"
+}
+
+test "operation accessors and patch is empty" {
+    let parsed = json_patch.parse_patch(
+        r#"[{"op":"move","from":"/a","path":"/b"},{"op":"add","path":"/c","value":null},{"op":"remove","path":"/d"}]"#,
+    )?
+    assert !parsed.is_empty()
+    assert json_patch.Patch.new().is_empty()
+    assert parsed.operations[0].from() == .Some("/a")
+    assert parsed.operations[0].value() is .None
+    assert parsed.operations[1].from() is .None
+    // Present null value is Some(Null), not None.
+    assert (parsed.operations[1].value() ?? value("1")?).is_null()
+    assert parsed.operations[2].value() is .None
+}
+
+test "pointer get dash and huge index are none" {
+    let doc = value(r#"{"items":[10,20]}"#)?
+    assert json_patch.pointer_get(doc, "/items/-") is .None
+    assert json_patch.pointer_get(doc, "/items/99999999999999999999") is .None
+    assert (json_patch.pointer_get(doc, "/items/1") ?? .Null).encode() == "20"
+}

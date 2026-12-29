@@ -3,7 +3,7 @@
 [![CI](https://github.com/Zul-Qarnain/blood-json-patch/actions/workflows/ci.yml/badge.svg)](https://github.com/Zul-Qarnain/blood-json-patch/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-red.svg)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-19%20offline-brightgreen.svg)](#develop)
+[![Tests](https://img.shields.io/badge/tests-24%20offline-brightgreen.svg)](#develop)
 
 **JSON Patch for [Blood](https://github.com/anomalyco/blood)** —
 [RFC 6902](https://www.rfc-editor.org/rfc/rfc6902) patch operations,
@@ -24,7 +24,7 @@ JSON type to convert between.
 ## Install
 
 ```sh
-blood pkg add github:Zul-Qarnain/blood-json-patch@v0.1.0 --name json_patch
+blood pkg add github:Zul-Qarnain/blood-json-patch@v0.1.1 --name json_patch
 blood pkg lock
 ```
 
@@ -83,6 +83,8 @@ blood run json_patch.examples.order_patch.main
 | `json_patch.patch_mut(mut doc, patch)` | `()` fails `{ PatchError }` | In place, like Rust's `patch(&mut doc, ..)`; assigns only on success |
 | `json_patch.merge(doc, patch)` | `std.json.Value` | RFC 7396 merge patch, input unchanged |
 | `json_patch.merge_mut(mut doc, patch)` | `()` | In place, like Rust's `merge(&mut doc, ..)` |
+| `json_patch.patch_unsafe_mut(mut doc, patch)` | `()` fails `{ PatchError }` | Rust `patch_unsafe` parity: **non-atomic**, earlier ops stay applied on failure. Prefer `patch`/`patch_mut` |
+| `json_patch.merge_diff(left, right)` | `std.json.Value` | Generate an RFC 7396 merge patch; cannot set a member to `null` (inherent to merge patch) |
 | `json_patch.diff(left, right)` | `Patch` | Patch that turns `left` into `right`; deterministic, not guaranteed minimal |
 | `json_patch.parse_patch(text)` | `Patch` fails `{ ParseError }` | Parse a patch document from JSON text |
 | `json_patch.from_value(value)` | `Patch` fails `{ ParseError }` | Rust's `from_value`: build a patch from a parsed JSON value |
@@ -99,14 +101,19 @@ variants wrapping `AddOperation` … `TestOperation` structs, and
 Constructors: `PatchOperation.add(path, value)`, `.remove(path)`,
 `.replace(path, value)`, `.move_to(from, path)`, `.copy_to(from, path)`
 (`move` is a Blood keyword and `copy` is reserved, hence the names),
-`.test(path, value)`, plus `Patch.new()` and `patch.push(op)`.
+`.test(path, value)`, plus `Patch.new()`, `patch.push(op)`,
+`patch.len()` and `patch.is_empty()`. Inspect an operation with
+`op.name()`, `op.path()`, `op.from()` (`Option<str>`, move/copy
+only) and `op.value()` (`Option<Value>`, add/replace/test only;
+a present `null` is `.Some(.Null)`).
 
 Semantics worth knowing:
 
 - **Atomicity.** `patch` returns a new document and never touches
   the input; `patch_mut` assigns only after every operation
   succeeds. A failure reports the 0-based operation index, its
-  `path`, and the kind. There is no `patch_unsafe` equivalent.
+  `path`, and the kind. `patch_unsafe_mut` exists for Rust
+  `patch_unsafe` parity and is the one non-atomic entry point.
 - **`test` equality is mathematical.** `1`, `1.0` and `1e0` are
   equal (compared exactly as decimals, any exponent size), `"1"`
   is not `1`, object member order does not matter, array order
@@ -169,16 +176,16 @@ blood test
 blood run json_patch.examples.order_patch.main
 ```
 
-19 offline tests: RFC 6902 appendix A, RFC 7396 examples, pointer
-escaping, array-index rules, move/copy rules, atomicity, parse
-errors, diff round-trips, duplicate keys, Bangla and emoji.
+24 offline tests: RFC 6902 appendix A, RFC 7396 examples, pointer
+escaping, array-index rules, move/copy rules, atomicity and
+`patch_unsafe_mut` partial results, parse errors, diff and
+merge-diff round-trips, duplicate keys, Bangla and emoji.
 
 ## Contributing
 
-Issues and pull requests are welcome. Please **star the repository
-first** — starring is how this small project gets discovered, and a
-star-gate check blocks merging until you have. See
-[CONTRIBUTING.md](CONTRIBUTING.md).
+Issues and pull requests are welcome; see
+[CONTRIBUTING.md](CONTRIBUTING.md). A star is appreciated — it helps
+this small project get discovered — but it is not required.
 
 ## License
 

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.1 — 2026-12-29
+
+### Added
+
+- `patch_unsafe_mut`, for Rust `patch_unsafe` parity: non-atomic,
+  operations before a failure stay applied. `patch`/`patch_mut`
+  remain atomic and are the recommended entry points.
+- `merge_diff(left, right)`: generate an RFC 7396 merge patch
+  (removed members become `null`, nested objects recurse), with
+  the inherent merge-patch limit that a member cannot be set to
+  `null`.
+- `Patch.is_empty()`, `PatchOperation.from()` and
+  `PatchOperation.value()` accessors.
+- 5 more tests (24 total): unsafe partial results, merge-diff
+  exact/round-trip/null limit, accessors, pointer-get `-`/huge
+  index.
+
+### Fixed
+
+- CI was red on every push: `blood pkg fetch` failed because no
+  `package.lock` was committed. The (empty) lockfile is now in
+  the repo, so fetch/check/lint/test/example all run.
+- README/CONTRIBUTING claimed a star-gate check blocked merging;
+  no such workflow existed. Corrected: a star is appreciated,
+  not required.
+
 ## 0.1.0 — 2026-12-29
 
 First release. Pilot #2 of the Rust to Blood series.

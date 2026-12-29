@@ -121,6 +121,11 @@ pub fn Patch.len(p: Patch) -> u64 {
     p.operations.len()
 }
 
+/// True when the patch has no operations; applying it is a no-op.
+pub fn Patch.is_empty(p: Patch) -> bool {
+    p.operations.len() == 0
+}
+
 pub fn PatchOperation.add(path: str, value: std.json.Value) -> PatchOperation {
     .Add(AddOperation { path: path.clone(), value: value.clone() })
 }
@@ -167,6 +172,26 @@ pub fn PatchOperation.name(op: PatchOperation) -> str {
         .Move(_) => "move",
         .Copy(_) => "copy",
         .Test(_) => "test",
+    }
+}
+
+/// The `from` pointer of a `move`/`copy`, `.None` for other ops.
+pub fn PatchOperation.from(op: PatchOperation) -> Option<str> {
+    match op {
+        .Move(inner) => .Some(inner.from.clone()),
+        .Copy(inner) => .Some(inner.from.clone()),
+        _ => .None,
+    }
+}
+
+/// The `value` of an `add`/`replace`/`test`, `.None` for other ops.
+/// A present JSON `null` is `.Some(.Null)`, not `.None`.
+pub fn PatchOperation.value(op: PatchOperation) -> Option<std.json.Value> {
+    match op {
+        .Add(inner) => .Some(inner.value.clone()),
+        .Replace(inner) => .Some(inner.value.clone()),
+        .Test(inner) => .Some(inner.value.clone()),
+        _ => .None,
     }
 }
 
@@ -994,10 +1019,24 @@ pub fn patch(
 }
 
 /// Apply a patch in place, like Rust's `patch(&mut doc, ..)`: on
-/// failure `doc` is left exactly as it was. There is no
-/// `patch_unsafe` equivalent; atomic is the only mode.
+/// failure `doc` is left exactly as it was.
 pub fn patch_mut(mut doc: std.json.Value, patch_doc: Patch) fails { PatchError } {
     doc = patch(doc, patch_doc)?
+}
+
+/// Apply a patch in place WITHOUT atomicity, mirroring Rust's
+/// `patch_unsafe`: operations are committed one by one, so when
+/// operation N fails, operations 0..N stay applied and `doc` is
+/// left partially patched. Prefer `patch`/`patch_mut` unless you
+/// specifically need Rust `patch_unsafe` semantics (e.g. you will
+/// discard the document on any failure anyway).
+pub fn patch_unsafe_mut(
+    mut doc: std.json.Value,
+    patch_doc: Patch,
+) fails { PatchError } {
+    for i in 0..patch_doc.operations.len() {
+        doc = apply_one(doc, patch_doc.operations[i].clone(), i)?
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1071,6 +1110,76 @@ pub fn merge(doc: std.json.Value, patch_doc: std.json.Value) -> std.json.Value {
 /// Apply a merge patch in place, like Rust's `merge(&mut doc, ..)`.
 pub fn merge_mut(mut doc: std.json.Value, patch_doc: std.json.Value) {
     doc = merge(doc, patch_doc)
+}
+
+/// Generate an RFC 7396 merge patch that turns `left` into
+/// `right`: `merge(left, merge_diff(left, right))` deeply equals
+/// `right`, with one inherent exception - merge patch cannot set
+/// a member to `null` (null means delete), so a `null` member in
+/// `right` that `left` lacks or holds differently will be absent
+/// after merging. Use `diff` (RFC 6902) when that matters.
+/// Removed members become `null`, changed nested objects recurse,
+/// arrays and scalars are replaced wholesale. Deterministic;
+/// member order follows `left`, then new members from `right`.
+pub fn merge_diff(
+    left: std.json.Value,
+    right: std.json.Value,
+) -> std.json.Value {
+    match right {
+        .Object { keys, values } => {
+            let theirs = unique_members(keys, values)
+            let mine_keys: Vec<str> = []
+            let mine_values: Vec<std.json.Value> = []
+            match left {
+                .Object { keys: left_keys, values: left_values } => {
+                    let mine = unique_members(left_keys, left_values)
+                    for i in 0..mine.0.len() {
+                        mine_keys.push(mine.0[i].clone())
+                        mine_values.push(mine.1[i].clone())
+                    }
+                }
+                _ => {}
+            }
+            let out_keys: Vec<str> = []
+            let out_values: Vec<std.json.Value> = []
+            for i in 0..mine_keys.len() {
+                let key = mine_keys[i].clone()
+                let found: u64 = 0
+                let at: u64 = 0
+                for j in 0..theirs.0.len() {
+                    if theirs.0[j] == key {
+                        found = 1
+                        at = j
+                    }
+                }
+                if found == 0 {
+                    out_keys.push(key)
+                    out_values.push(.Null)
+                } else if !equal(mine_values[i].clone(), theirs.1[at].clone()) {
+                    out_keys.push(key)
+                    out_values.push(merge_diff(
+                        mine_values[i].clone(),
+                        theirs.1[at].clone(),
+                    ))
+                }
+            }
+            for j in 0..theirs.0.len() {
+                let key = theirs.0[j].clone()
+                let found: u64 = 0
+                for i in 0..mine_keys.len() {
+                    if mine_keys[i] == key {
+                        found = 1
+                    }
+                }
+                if found == 0 {
+                    out_keys.push(key)
+                    out_values.push(merge_diff(.Null, theirs.1[j].clone()))
+                }
+            }
+            object_from_vecs(out_keys, out_values)
+        }
+        _ => right.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------
